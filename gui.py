@@ -1,0 +1,1023 @@
+"""APC Macropad — DearPyGui configuration interface.
+
+Visual 8x8 pad grid editor with MIDI learn, action configuration,
+LED color picker, fader config, OBS settings, and profile management.
+"""
+
+import os
+import queue
+import threading
+import time
+
+import dearpygui.dearpygui as dpg
+
+from midi_feedback import DEFAULT_COLORS, DEFAULT_COLOR_NAMES
+
+# ── Color Helpers ────────────────────────────────────────────────
+
+# Map MIDI velocity palette names to approximate RGB for GUI display
+_PALETTE_RGB = {
+    "off":           (40, 40, 40),
+    "red":           (180, 30, 30),
+    "red_dark":      (100, 15, 15),
+    "red_bright":    (255, 40, 40),
+    "amber":         (200, 120, 20),
+    "orange":        (220, 90, 20),
+    "yellow":        (200, 190, 30),
+    "yellow_bright": (255, 240, 50),
+    "green":         (30, 180, 40),
+    "green_bright":  (50, 255, 60),
+    "cyan":          (30, 200, 200),
+    "cyan_bright":   (50, 255, 255),
+    "blue":          (40, 80, 220),
+    "blue_bright":   (60, 120, 255),
+    "purple":        (140, 40, 200),
+    "magenta":       (200, 50, 200),
+    "pink":          (220, 100, 160),
+    "pink_bright":   (255, 130, 200),
+    "white":         (220, 220, 220),
+    "white_warm":    (240, 220, 180),
+}
+
+def color_to_rgb(name):
+    """Convert a color name to RGB tuple for GUI display."""
+    return _PALETTE_RGB.get(name, (60, 60, 60))
+
+def rgb_to_dpg(rgb):
+    """Convert (R, G, B) to DearPyGui color list [R, G, B, 255] (0-1 range)."""
+    return [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, 1.0]
+
+
+# ── Action Type Definitions ──────────────────────────────────────
+
+ACTION_TYPES = [
+    ("obs_scene",           "OBS: Switch Scene"),
+    ("obs_stream",          "OBS: Start/Stop Stream"),
+    ("obs_record",          "OBS: Start/Stop Record"),
+    ("obs_virtualcam",      "OBS: Toggle Virtual Cam"),
+    ("obs_source_mute",     "OBS: Mute Source"),
+    ("obs_source_toggle",   "OBS: Show/Hide Source"),
+    ("obs_volume_mute",     "OBS: Volume Mute"),
+    ("obs_filter",          "OBS: Toggle Filter"),
+    ("keystroke",           "Keyboard Shortcut"),
+    ("launch",              "Launch Application"),
+    ("shell",               "Run Command"),
+    ("media",               "Media Key"),
+]
+
+def get_action_display(action_type):
+    for atype, display in ACTION_TYPES:
+        if atype == action_type:
+            return display
+    return action_type
+
+# ── GUI State ────────────────────────────────────────────────────
+
+class GuiState:
+    def __init__(self):
+        self.config = {}
+        self.config_path = ""
+        self.selected_pad: int | None = None       # note 0-63 currently being edited
+        self.selected_fader: int | None = None    # cc index in faders list
+        self.pads_config = {}          # {note: config_dict}
+        self.faders_config = []        # [{cc, label, action, ...}]
+        self.pending = False           # unsaved changes
+        self.midi_learn_note = None    # if set, next pad press maps to this note
+        self.engine_running = False
+        self.engine_callbacks = None   # set by main when engine is launched
+
+    def set_config(self, config, path):
+        self.config = config
+        self.config_path = path
+        self.pads_config = {}
+        self.faders_config = []
+        for pad in config.get("pads", []):
+            note = pad.get("note")
+            if note is not None:
+                self.pads_config[note] = dict(pad)
+        for fader in config.get("faders", []):
+            self.faders_config.append(dict(fader))
+        self.pending = False
+
+    def to_config(self):
+        """Convert GUI state back to config dict."""
+        config = dict(self.config)
+        config["pads"] = [
+            {**cfg, "note": note}
+            for note, cfg in sorted(self.pads_config.items())
+        ]
+        config["faders"] = [
+            {**cfg}
+            for cfg in self.faders_config
+        ]
+        config.setdefault("device", {})
+        config.setdefault("obs", {})
+        config.setdefault("settings", {})
+        config.setdefault("led", {})
+        return config
+
+
+state = GuiState()
+
+
+# ── Pad Grid ─────────────────────────────────────────────────────
+
+def build_pad_grid():
+    """Build the 8x8 pad button grid."""
+    with dpg.child_window(tag="pad_grid_container", width=400, height=420):
+        with dpg.table(header_row=False, borders_innerH=True, borders_innerV=True,
+                       policy=dpg.mvTable_SizingFixedFit):
+            dpg.add_table_column(width=48)
+            dpg.add_table_column(width=48)
+            dpg.add_table_column(width=48)
+            dpg.add_table_column(width=48)
+            dpg.add_table_column(width=48)
+            dpg.add_table_column(width=48)
+            dpg.add_table_column(width=48)
+            dpg.add_table_column(width=48)
+
+            for row in range(8):
+                with dpg.table_row():
+                    for col in range(8):
+                        note = row * 8 + col
+                        tag = f"pad_{note}"
+                        label = f"{note}"
+                        cfg = state.pads_config.get(note)
+                        color_name = "off"
+                        if cfg:
+                            led = cfg.get("led", {})
+                            color_name = led.get("color", "off") if led else "off"
+                            label = cfg.get("label", "")[:5] or f"{note}"
+
+                        rgb = color_to_rgb(color_name)
+                        dpg_color = rgb_to_dpg(rgb)
+
+                        with dpg.table_cell():
+                            dpg.add_button(
+                                label=label,
+                                tag=tag,
+                                width=46, height=42,
+                                callback=on_pad_clicked,
+                                user_data=note,
+                            )
+                            with dpg.theme() as theme:
+                                with dpg.theme_component(dpg.mvButton):
+                                    dpg.add_theme_color(dpg.mvThemeCol_Button, dpg_color)
+                                    dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered,
+                                                       [min(rgb[0]/255+0.15, 1),
+                                                        min(rgb[1]/255+0.15, 1),
+                                                        min(rgb[2]/255+0.15, 1), 1.0])
+                                    dpg.add_theme_color(dpg.mvThemeCol_ButtonActive,
+                                                       [min(rgb[0]/255+0.3, 1),
+                                                        min(rgb[1]/255+0.3, 1),
+                                                        min(rgb[2]/255+0.3, 1), 1.0])
+                                    dpg.add_theme_color(dpg.mvThemeCol_Text, [1, 1, 1, 1])
+                            dpg.bind_item_theme(tag, theme)
+
+
+def refresh_pad_grid():
+    """Refresh all pad button colors and labels."""
+    for row in range(8):
+        for col in range(8):
+            note = row * 8 + col
+            tag = f"pad_{note}"
+            if not dpg.does_item_exist(tag):
+                continue
+
+            cfg = state.pads_config.get(note)
+            color_name = "off"
+            label = f"{note}"
+            if cfg:
+                led = cfg.get("led", {})
+                color_name = led.get("color", "off") if led else "off"
+                label = cfg.get("label", "")[:5] or f"{note}"
+
+            rgb = color_to_rgb(color_name)
+            dpg_color = rgb_to_dpg(rgb)
+            dpg.set_item_label(tag, label)
+
+            theme = dpg.add_theme()
+            with dpg.theme_component(dpg.mvButton):
+                dpg.add_theme_color(dpg.mvThemeCol_Button, dpg_color)
+                dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered,
+                                   [min(rgb[0]/255+0.15, 1), min(rgb[1]/255+0.15, 1),
+                                    min(rgb[2]/255+0.15, 1), 1.0])
+                dpg.add_theme_color(dpg.mvThemeCol_ButtonActive,
+                                   [min(rgb[0]/255+0.3, 1), min(rgb[1]/255+0.3, 1),
+                                    min(rgb[2]/255+0.3, 1), 1.0])
+                dpg.add_theme_color(dpg.mvThemeCol_Text, [1, 1, 1, 1])
+            dpg.bind_item_theme(tag, theme)
+            # Clean up old theme (best effort)
+            try:
+                dpg.delete_item(theme)
+            except Exception:
+                pass
+
+
+def on_pad_clicked(sender, app_data, user_data):
+    note = user_data
+    state.selected_pad = note
+    state.selected_fader = None
+    refresh_config_panel()
+
+
+# ── Config Panel (Right Side) ────────────────────────────────────
+
+def refresh_config_panel():
+    """Rebuild the config panel for the currently selected pad/fader."""
+    if dpg.does_item_exist("config_panel"):
+        dpg.delete_item("config_panel")
+
+    with dpg.child_window(tag="config_panel", parent="right_column", height=-1):
+
+        if state.selected_pad is not None:
+            _build_pad_config(state.selected_pad)
+        elif state.selected_fader is not None:
+            _build_fader_config(state.selected_fader)
+        else:
+            dpg.add_text("Select a pad from the grid to configure it.")
+            dpg.add_spacer()
+            dpg.add_separator()
+            dpg.add_text("Quick Actions:")
+            dpg.add_button(label="Clear All Pads", callback=_clear_all_pads)
+            dpg.add_button(label="New Fader Mapping", callback=_add_fader)
+
+
+def _build_pad_config(note):
+    cfg = state.pads_config.get(note, {"note": note})
+    dpg.add_text(f"Pad {note} - Configuration")
+    dpg.add_separator()
+
+    # Label
+    dpg.add_text("Label:")
+    dpg.add_input_text(
+        tag=f"pad_label_{note}",
+        default_value=cfg.get("label", ""),
+        width=240,
+        callback=_on_field_changed,
+    )
+
+    # Action type
+    dpg.add_text("Action:")
+    current_action = cfg.get("action", "")
+    action_items = [display for atype, display in ACTION_TYPES]
+    current_idx = 0
+    for i, (atype, display) in enumerate(ACTION_TYPES):
+        if atype == current_action:
+            current_idx = i
+            break
+
+    dpg.add_combo(
+        tag=f"pad_action_{note}",
+        items=action_items,
+        default_value=action_items[current_idx] if action_items else "",
+        width=240,
+        callback=lambda s, a, u: _on_action_changed(u, a),
+        user_data=note,
+    )
+
+    dpg.add_spacer()
+
+    # Action-specific parameters
+    _build_action_params(note, cfg)
+
+    dpg.add_separator()
+    dpg.add_spacer()
+
+    # LED settings
+    _build_led_config(note, cfg)
+
+    dpg.add_separator()
+    dpg.add_spacer()
+
+    dpg.add_button(label="MIDI Learn", callback=lambda: _start_midi_learn(note))
+    dpg.add_same_line()
+    dpg.add_button(label="Clear", callback=lambda: _clear_pad(note))
+    dpg.add_same_line()
+    dpg.add_button(label="Remove", callback=lambda: _remove_pad(note))
+
+    if state.midi_learn_note == note:
+        dpg.add_text("Listening... press the physical pad to assign.",
+                     color=[255, 200, 50, 255])
+
+
+def _build_action_params(note, cfg):
+    action = cfg.get("action", "")
+    tag_prefix = f"pad_param_{note}_"
+
+    if action == "obs_scene":
+        dpg.add_text("Scene Name:")
+        dpg.add_input_text(tag=tag_prefix + "scene", default_value=cfg.get("scene", ""),
+                          width=240, callback=_on_field_changed)
+
+    elif action == "obs_source_mute":
+        dpg.add_text("Source Name:")
+        dpg.add_input_text(tag=tag_prefix + "source", default_value=cfg.get("source", ""),
+                          width=240, callback=_on_field_changed)
+
+    elif action == "obs_source_toggle":
+        dpg.add_text("Scene Name:")
+        dpg.add_input_text(tag=tag_prefix + "scene", default_value=cfg.get("scene", ""),
+                          width=240, callback=_on_field_changed)
+        dpg.add_text("Source Name:")
+        dpg.add_input_text(tag=tag_prefix + "source", default_value=cfg.get("source", ""),
+                          width=240, callback=_on_field_changed)
+
+    elif action == "obs_volume_mute":
+        dpg.add_text("Source Name:")
+        dpg.add_input_text(tag=tag_prefix + "source", default_value=cfg.get("source", ""),
+                          width=240, callback=_on_field_changed)
+
+    elif action == "obs_filter":
+        dpg.add_text("Source Name:")
+        dpg.add_input_text(tag=tag_prefix + "source", default_value=cfg.get("source", ""),
+                          width=240, callback=_on_field_changed)
+        dpg.add_text("Filter Name:")
+        dpg.add_input_text(tag=tag_prefix + "filter", default_value=cfg.get("filter", ""),
+                          width=240, callback=_on_field_changed)
+
+    elif action == "keystroke":
+        dpg.add_text("Key Combination (e.g., ctrl+c):")
+        dpg.add_input_text(tag=tag_prefix + "keys", default_value=cfg.get("keys", ""),
+                          width=240, callback=_on_field_changed)
+
+    elif action == "launch":
+        dpg.add_text("Program Path:")
+        dpg.add_input_text(tag=tag_prefix + "path", default_value=cfg.get("path", ""),
+                          width=240, callback=_on_field_changed)
+
+    elif action == "shell":
+        dpg.add_text("Command:")
+        dpg.add_input_text(tag=tag_prefix + "command", default_value=cfg.get("command", ""),
+                          width=240, callback=_on_field_changed)
+
+    elif action == "media":
+        media_opts = ["play_pause", "next", "prev", "vol_up", "vol_down", "mute"]
+        dpg.add_text("Media Command:")
+        current_media = cfg.get("command", "play_pause")
+        dpg.add_combo(tag=tag_prefix + "command", items=media_opts,
+                     default_value=current_media, width=240,
+                     callback=_on_field_changed)
+
+
+def _build_led_config(note, cfg):
+    led = cfg.get("led", {})
+    dpg.add_text("LED Settings:")
+    dpg.add_text("Color:")
+    color_name = led.get("color", "off")
+    try:
+        current_color_idx = DEFAULT_COLOR_NAMES.index(color_name)
+    except ValueError:
+        current_color_idx = 0
+
+    dpg.add_combo(
+        tag=f"pad_led_color_{note}",
+        items=DEFAULT_COLOR_NAMES,
+        default_value=color_name,
+        width=120,
+        callback=lambda s, a, u: _on_led_changed(u, "color", a),
+        user_data=note,
+    )
+
+    dpg.add_text("Pattern:")
+    patterns = ["static", "blink", "breathe", "double_blink"]
+    current_pattern = led.get("pattern", "static")
+    dpg.add_combo(
+        tag=f"pad_led_pattern_{note}",
+        items=patterns,
+        default_value=current_pattern,
+        width=120,
+        callback=lambda s, a, u: _on_led_changed(u, "pattern", a),
+        user_data=note,
+    )
+
+    dpg.add_text("Speed:")
+    current_speed = led.get("speed", 1.0)
+    dpg.add_slider_float(
+        tag=f"pad_led_speed_{note}",
+        default_value=current_speed,
+        min_value=0.1, max_value=10.0,
+        width=200,
+        callback=lambda s, a, u: _on_led_changed(u, "speed", a),
+        user_data=note,
+    )
+
+
+def _on_action_changed(note, display_name):
+    """When action type combo changes."""
+    for atype, display in ACTION_TYPES:
+        if display == display_name:
+            cfg = state.pads_config.get(note, {"note": note})
+            cfg["action"] = atype
+            state.pads_config[note] = cfg
+            state.pending = True
+            refresh_pad_grid()
+            refresh_config_panel()
+            return
+
+
+def _on_field_changed(sender, app_data, user_data):
+    """Generic field change handler — save to config."""
+    if state.selected_pad is not None:
+        note = state.selected_pad
+        cfg = state.pads_config.get(note, {"note": note})
+        tag = dpg.get_item_label(sender) or ""
+        # Extract field from tag naming convention
+        tag_str = dpg.get_item_alias(sender)
+        if tag_str and tag_str.startswith("pad_param_"):
+            # pad_param_{note}_{fieldname}
+            parts = tag_str.split("_", 3)
+            if len(parts) >= 3:
+                field = parts[3] if len(parts) > 3 else ""
+                if field:
+                    cfg[field] = app_data
+        elif tag_str and tag_str.startswith("pad_label_"):
+            cfg["label"] = app_data
+        else:
+            return
+
+        state.pads_config[note] = cfg
+        state.pending = True
+        refresh_pad_grid()
+
+    elif state.selected_fader is not None:
+        idx = state.selected_fader
+        if idx < len(state.faders_config):
+            cfg = state.faders_config[idx]
+            tag_str = dpg.get_item_alias(sender)
+            if tag_str and "label" in tag_str:
+                cfg["label"] = app_data
+            elif tag_str and "source" in tag_str:
+                cfg["source"] = app_data
+            elif tag_str and "cc" in tag_str:
+                try:
+                    cfg["cc"] = int(app_data)
+                except ValueError:
+                    pass
+            state.faders_config[idx] = cfg
+            state.pending = True
+
+
+def _on_led_changed(note, field, value):
+    cfg = state.pads_config.get(note, {"note": note})
+    led = dict(cfg.get("led", {}))
+    led[field] = value
+    cfg["led"] = led
+    state.pads_config[note] = cfg
+    state.pending = True
+    refresh_pad_grid()
+
+
+def _start_midi_learn(note):
+    state.midi_learn_note = note
+    if state.engine_callbacks and state.engine_callbacks.get("midi_learn"):
+        state.engine_callbacks["midi_learn"](note)
+    refresh_config_panel()
+
+
+def _clear_pad(note):
+    """Reset pad config to defaults."""
+    state.pads_config[note] = {"note": note, "action": "", "label": ""}
+    state.pending = True
+    refresh_pad_grid()
+    refresh_config_panel()
+
+
+def _remove_pad(note):
+    """Remove pad mapping entirely."""
+    state.pads_config.pop(note, None)
+    state.selected_pad = None
+    state.pending = True
+    refresh_pad_grid()
+    refresh_config_panel()
+
+
+def _clear_all_pads():
+    state.pads_config.clear()
+    state.faders_config.clear()
+    state.pending = True
+    refresh_pad_grid()
+    refresh_config_panel()
+
+
+def _add_fader():
+    new_cc = max([f.get("cc", 47) for f in state.faders_config], default=47) + 1
+    if new_cc > 56:
+        new_cc = 48
+        while any(f.get("cc") == new_cc for f in state.faders_config):
+            new_cc += 1
+    state.faders_config.append({"cc": new_cc, "label": f"Fader {len(state.faders_config)+1}", "action": "obs_volume", "source": ""})
+    state.selected_fader = len(state.faders_config) - 1
+    state.selected_pad = None
+    state.pending = True
+    refresh_config_panel()
+    refresh_fader_list()
+
+
+def _build_fader_config(idx):
+    if idx >= len(state.faders_config):
+        return
+    cfg = state.faders_config[idx]
+    dpg.add_text(f"Fader {idx+1} - Configuration")
+    dpg.add_separator()
+
+    dpg.add_text("CC Number:")
+    dpg.add_input_int(tag=f"fader_cc_{idx}", default_value=cfg.get("cc", 48),
+                     width=100, callback=_on_field_changed)
+
+    dpg.add_text("Label:")
+    dpg.add_input_text(tag=f"fader_label_{idx}", default_value=cfg.get("label", ""),
+                      width=240, callback=_on_field_changed)
+
+    dpg.add_text("Action:")
+    action = cfg.get("action", "obs_volume")
+    dpg.add_combo(
+        tag=f"fader_action_{idx}",
+        items=["obs_volume"],
+        default_value=action,
+        width=240,
+        callback=lambda s, a, u: _on_fader_action(u, a),
+        user_data=idx,
+    )
+
+    dpg.add_text("Source:")
+    dpg.add_input_text(tag=f"fader_source_{idx}", default_value=cfg.get("source", ""),
+                      width=240, callback=_on_field_changed)
+
+    dpg.add_spacer()
+    dpg.add_button(label="Remove", callback=lambda: _remove_fader(idx))
+
+
+def _on_fader_action(idx, action):
+    if idx < len(state.faders_config):
+        state.faders_config[idx]["action"] = action
+        state.pending = True
+
+
+def _remove_fader(idx):
+    if idx < len(state.faders_config):
+        state.faders_config.pop(idx)
+        state.selected_fader = None
+        state.pending = True
+        refresh_fader_list()
+        refresh_config_panel()
+
+
+# ── Fader List ───────────────────────────────────────────────────
+
+def build_fader_list():
+    """Show the list of configured faders."""
+    refresh_fader_list()
+
+
+def refresh_fader_list():
+    if dpg.does_item_exist("fader_list"):
+        dpg.delete_item("fader_list")
+
+    with dpg.child_window(tag="fader_list", parent="right_column", height=-1):
+        dpg.add_text("Fader Mappings")
+        dpg.add_separator()
+        if not state.faders_config:
+            dpg.add_text("No faders configured.")
+        for i, cfg in enumerate(state.faders_config):
+            label = cfg.get("label", f"Fader {i+1}")
+            dpg.add_button(
+                label=f"CC {cfg.get('cc', '?')}: {label}",
+                callback=lambda s, a, u: (
+                    setattr(state, 'selected_fader', u),
+                    setattr(state, 'selected_pad', None),
+                    refresh_config_panel()
+                ),
+                user_data=i,
+                width=240,
+            )
+        dpg.add_spacer()
+        dpg.add_button(label="+ Add Fader", callback=_add_fader, width=120)
+
+
+# ── OBS Settings Tab ─────────────────────────────────────────────
+
+def build_obs_settings():
+    obs = state.config.get("obs", {})
+    dpg.add_text("OBS WebSocket Settings")
+    dpg.add_separator()
+    dpg.add_text("Host:")
+    dpg.add_input_text(tag="obs_host", default_value=obs.get("host", "localhost"),
+                      width=200, callback=_on_obs_changed)
+    dpg.add_text("Port:")
+    dpg.add_input_int(tag="obs_port", default_value=obs.get("port", 4455),
+                     width=100, callback=_on_obs_changed)
+    dpg.add_text("Password:")
+    dpg.add_input_text(tag="obs_password", default_value=obs.get("password", ""),
+                      width=200, callback=_on_obs_changed, password=True)
+    dpg.add_text("Reconnect Delay (seconds):")
+    dpg.add_input_int(tag="obs_reconnect", default_value=obs.get("reconnect_delay", 2),
+                     width=100, callback=_on_obs_changed)
+
+
+def _on_obs_changed(sender, app_data, user_data):
+    obs = state.config.setdefault("obs", {})
+    tag = dpg.get_item_alias(sender)
+    if tag == "obs_host":
+        obs["host"] = str(app_data)
+    elif tag == "obs_port":
+        obs["port"] = int(app_data)
+    elif tag == "obs_password":
+        obs["password"] = str(app_data)
+    elif tag == "obs_reconnect":
+        obs["reconnect_delay"] = int(app_data)
+    state.pending = True
+
+
+# ── LED Settings Tab ─────────────────────────────────────────────
+
+def build_led_settings():
+    led_cfg = state.config.get("led", {})
+    idle_cfg = led_cfg.get("idle", {})
+    dpg.add_text("Global LED Settings")
+    dpg.add_separator()
+
+    dpg.add_text("Idle Pattern:")
+    patterns = ["none", "wave", "ripple", "pulse"]
+    current_idle = idle_cfg.get("pattern", "none") or "none"
+    dpg.add_combo(
+        tag="led_idle_pattern",
+        items=patterns,
+        default_value=current_idle,
+        width=150,
+        callback=_on_led_global_changed,
+    )
+
+    dpg.add_text("Idle Speed:")
+    dpg.add_slider_float(
+        tag="led_idle_speed",
+        default_value=idle_cfg.get("speed", 1.0),
+        min_value=0.1, max_value=5.0,
+        width=200,
+        callback=_on_led_global_changed,
+    )
+
+    dpg.add_text("Default Pad Color:")
+    default_color = led_cfg.get("default_color", "off")
+    dpg.add_combo(
+        tag="led_default_color",
+        items=DEFAULT_COLOR_NAMES,
+        default_value=default_color,
+        width=150,
+        callback=_on_led_global_changed,
+    )
+
+    dpg.add_spacer()
+    dpg.add_separator()
+    dpg.add_text("Quick Actions:")
+    dpg.add_button(label="Turn All LEDs Off", callback=lambda: _set_all_leds("off"))
+    dpg.add_button(label="Set All Pads to Blue", callback=lambda: _set_all_leds("blue"))
+
+
+def _on_led_global_changed(sender, app_data, user_data):
+    led_cfg = state.config.setdefault("led", {})
+    idle_cfg = led_cfg.setdefault("idle", {})
+    tag = dpg.get_item_alias(sender)
+    if tag == "led_idle_pattern":
+        idle_cfg["pattern"] = None if app_data == "none" else app_data
+    elif tag == "led_idle_speed":
+        idle_cfg["speed"] = app_data
+    elif tag == "led_default_color":
+        led_cfg["default_color"] = app_data
+    state.pending = True
+
+
+def _set_all_leds(color):
+    for note in range(64):
+        cfg = state.pads_config.get(note)
+        if cfg:
+            led = dict(cfg.get("led", {}))
+            led["color"] = color
+            led["pattern"] = "static"
+            cfg["led"] = led
+        else:
+            state.pads_config[note] = {
+                "note": note,
+                "action": "",
+                "label": "",
+                "led": {"color": color, "pattern": "static", "speed": 1.0},
+            }
+    state.pending = True
+    refresh_pad_grid()
+    refresh_config_panel()
+
+
+# ── Tab Management ───────────────────────────────────────────────
+
+def on_tab_changed(sender, app_data, user_data):
+    tab_name = app_data
+    if dpg.does_item_exist("right_column"):
+        # Clear right column
+        for child in dpg.get_item_children("right_column", 1):
+            dpg.delete_item(child)
+
+    state.selected_pad = None
+    state.selected_fader = None
+
+    if tab_name == "Pads":
+        with dpg.child_window(tag="config_panel", parent="right_column", height=-1):
+            dpg.add_text("Select a pad on the left to configure it.")
+    elif tab_name == "Faders":
+        build_fader_list()
+    elif tab_name == "OBS":
+        with dpg.child_window(tag="obs_panel", parent="right_column", height=-1):
+            build_obs_settings()
+    elif tab_name == "LED":
+        with dpg.child_window(tag="led_panel", parent="right_column", height=-1):
+            build_led_settings()
+    elif tab_name == "Settings":
+        with dpg.child_window(tag="settings_panel", parent="right_column", height=-1):
+            build_settings_tab()
+
+
+def build_settings_tab():
+    settings = state.config.get("settings", {})
+    device = state.config.get("device", {})
+
+    dpg.add_text("Device Settings")
+    dpg.add_separator()
+    dpg.add_text("MIDI Device Name (partial match):")
+    dpg.add_input_text(
+        tag="device_name",
+        default_value=device.get("name", "APC mini mk2"),
+        width=200,
+        callback=lambda s, a, u: (
+            state.config.setdefault("device", {}).__setitem__("name", a),
+            setattr(state, 'pending', True)
+        ),
+    )
+
+    dpg.add_spacer()
+    dpg.add_text("Debug:")
+    dpg.add_checkbox(
+        tag="debug_midi",
+        label="Log MIDI events",
+        default_value=settings.get("debug_midi", False),
+        callback=lambda s, a, u: (
+            state.config.setdefault("settings", {}).__setitem__("debug_midi", a),
+            setattr(state, 'pending', True)
+        ),
+    )
+
+
+# ── Save / Load ──────────────────────────────────────────────────
+
+def save_config(sender=None, app_data=None, user_data=None):
+    config = state.to_config()
+    content = _toml_dumps(config)
+    path = state.config_path
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        state.pending = False
+        _set_status(f"Saved to {path}")
+    except Exception as e:
+        _set_status(f"Save failed: {e}", error=True)
+
+
+def _toml_dumps(config):
+    """Minimal TOML serializer for our config structure."""
+    lines = []
+    lines.append("# APC Macropad — Configuration")
+    lines.append("")
+
+    # [device]
+    device = config.get("device", {})
+    lines.append("[device]")
+    lines.append(f'name = "{device.get("name", "APC mini mk2")}"')
+    lines.append("")
+
+    # [obs]
+    obs = config.get("obs", {})
+    lines.append("[obs]")
+    lines.append(f'host = "{obs.get("host", "localhost")}"')
+    lines.append(f"port = {obs.get('port', 4455)}")
+    lines.append(f'password = "{obs.get("password", "")}"')
+    lines.append(f"reconnect_delay = {obs.get('reconnect_delay', 2)}")
+    lines.append("")
+
+    # [led]
+    led = config.get("led", {})
+    if led:
+        lines.append("[led]")
+        lines.append(f'default_color = "{led.get("default_color", "off")}"')
+        idle = led.get("idle", {})
+        if idle and idle.get("pattern"):
+            lines.append("")
+            lines.append("[led.idle]")
+            lines.append(f'pattern = "{idle["pattern"]}"')
+            lines.append(f"speed = {idle.get('speed', 1.0)}")
+        lines.append("")
+
+    # [[pads]]
+    for pad in config.get("pads", []):
+        lines.append("[[pads]]")
+        lines.append(f"note = {pad['note']}")
+        label = pad.get("label", "")
+        lines.append(f'label = "{label}"')
+        action = pad.get("action", "")
+        lines.append(f'action = "{action}"')
+
+        if action == "obs_scene":
+            lines.append(f'scene = "{pad.get("scene", "")}"')
+        elif action == "obs_source_mute":
+            lines.append(f'source = "{pad.get("source", "")}"')
+        elif action == "obs_source_toggle":
+            lines.append(f'scene = "{pad.get("scene", "")}"')
+            lines.append(f'source = "{pad.get("source", "")}"')
+        elif action == "obs_volume_mute":
+            lines.append(f'source = "{pad.get("source", "")}"')
+        elif action == "obs_filter":
+            lines.append(f'source = "{pad.get("source", "")}"')
+            lines.append(f'filter = "{pad.get("filter", "")}"')
+        elif action == "keystroke":
+            lines.append(f'keys = "{pad.get("keys", "")}"')
+        elif action == "launch":
+            lines.append(f'path = "{pad.get("path", "")}"')
+        elif action == "shell":
+            lines.append(f'command = "{pad.get("command", "")}"')
+        elif action == "media":
+            lines.append(f'command = "{pad.get("command", "play_pause")}"')
+
+        led_cfg = pad.get("led")
+        if led_cfg:
+            lines.append("")
+            lines.append("[pads.led]")
+            lines.append(f'color = "{led_cfg.get("color", "off")}"')
+            lines.append(f'pattern = "{led_cfg.get("pattern", "static")}"')
+            lines.append(f"speed = {led_cfg.get('speed', 1.0)}")
+        lines.append("")
+
+    # [[faders]]
+    for fader in config.get("faders", []):
+        lines.append("[[faders]]")
+        lines.append(f"cc = {fader.get('cc', 0)}")
+        lines.append(f'label = "{fader.get("label", "")}"')
+        lines.append(f'action = "{fader.get("action", "obs_volume")}"')
+        lines.append(f'source = "{fader.get("source", "")}"')
+        lines.append("")
+
+    # [settings]
+    settings = config.get("settings", {})
+    if settings:
+        lines.append("[settings]")
+        for key, val in settings.items():
+            if isinstance(val, bool):
+                lines.append(f"{key} = {str(val).lower()}")
+            elif isinstance(val, str):
+                lines.append(f'{key} = "{val}"')
+            else:
+                lines.append(f"{key} = {val}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+# ── Profile Management ───────────────────────────────────────────
+
+def save_profile_as():
+    """Save config to a new file via file dialog."""
+    # DearPyGui file dialog
+    with dpg.file_dialog(
+        directory_selector=False,
+        show=True,
+        callback=_on_save_profile,
+        tag="save_dialog",
+        default_path=state.config_path,
+        default_filename="profile.toml",
+    ):
+        dpg.add_file_extension(".toml", color=[0, 255, 0, 255])
+
+
+def load_profile():
+    with dpg.file_dialog(
+        directory_selector=False,
+        show=True,
+        callback=_on_load_profile,
+        tag="load_dialog",
+        default_path=os.path.dirname(state.config_path),
+    ):
+        dpg.add_file_extension(".toml", color=[0, 255, 0, 255])
+
+
+def _on_save_profile(sender, app_data, user_data):
+    path = app_data.get("file_path_name", "")
+    if path:
+        state.config_path = path
+        save_config()
+
+
+def _on_load_profile(sender, app_data, user_data):
+    path = app_data.get("file_path_name", "")
+    if path:
+        try:
+            import tomllib
+        except ImportError:
+            import tomli as tomllib
+        try:
+            with open(path, "rb") as f:
+                config = tomllib.load(f)
+            state.set_config(config, path)
+            refresh_pad_grid()
+            refresh_config_panel()
+            _set_status(f"Loaded {path}")
+        except Exception as e:
+            _set_status(f"Load failed: {e}", error=True)
+
+
+# ── Status Bar ───────────────────────────────────────────────────
+
+def _set_status(msg, error=False):
+    if dpg.does_item_exist("status_text"):
+        color = [255, 100, 100, 255] if error else [180, 180, 180, 255]
+        dpg.set_value("status_text", msg)
+        dpg.configure_item("status_text", color=color)
+
+
+# ── Main GUI ─────────────────────────────────────────────────────
+
+def build_gui(config, config_path):
+    """Build the entire GUI."""
+    global state
+    state.set_config(config, config_path)
+
+    dpg.create_context()
+    dpg.create_viewport(title="APC Macropad — Configuration", width=1050, height=700)
+    dpg.setup_dearpygui()
+
+    with dpg.window(tag="main_window", label="APC Macropad", no_title_bar=False):
+        # Menu bar
+        with dpg.menu_bar():
+            with dpg.menu(label="File"):
+                dpg.add_menu_item(label="Save", callback=save_config)
+                dpg.add_menu_item(label="Save As...", callback=save_profile_as)
+                dpg.add_menu_item(label="Load...", callback=load_profile)
+                dpg.add_separator()
+                dpg.add_menu_item(label="Exit", callback=lambda: dpg.stop_dearpygui())
+
+            with dpg.menu(label="Profiles"):
+                dpg.add_menu_item(label="Save As Profile...", callback=save_profile_as)
+                dpg.add_menu_item(label="Load Profile...", callback=load_profile)
+
+            with dpg.menu(label="Tools"):
+                dpg.add_menu_item(label="Clear All Mappings", callback=_clear_all_pads)
+
+        # Main layout: left = pads, right = tabs
+        with dpg.group(horizontal=True):
+            # Left: pad grid
+            build_pad_grid()
+
+            # Right: tabbed config area
+            with dpg.child_window(tag="right_column", width=580, height=600):
+                with dpg.tab_bar(
+                    tag="config_tabs",
+                    callback=lambda s, a, u: on_tab_changed(s, a, u),
+                ):
+                    with dpg.tab(label="Pads", tag="tab_pads"):
+                        with dpg.child_window(tag="config_panel", height=-1):
+                            dpg.add_text("Select a pad on the left to configure it.")
+                    with dpg.tab(label="Faders", tag="tab_faders"):
+                        pass
+                    with dpg.tab(label="OBS", tag="tab_obs"):
+                        with dpg.child_window(tag="obs_panel", height=-1):
+                            build_obs_settings()
+                    with dpg.tab(label="LED", tag="tab_led"):
+                        with dpg.child_window(tag="led_panel", height=-1):
+                            build_led_settings()
+                    with dpg.tab(label="Settings", tag="tab_settings"):
+                        with dpg.child_window(tag="settings_panel", height=-1):
+                            build_settings_tab()
+
+        # Status bar
+        with dpg.group(horizontal=True):
+            dpg.add_text(tag="status_text", default_value="Ready")
+            dpg.add_spacer()
+            dpg.add_text(tag="pending_indicator", default_value="", color=[200, 150, 50, 255])
+
+    dpg.show_viewport()
+    dpg.set_primary_window("main_window", True)
+
+    # Periodic status update
+    def update_loop():
+        while dpg.is_dearpygui_running():
+            if state.pending:
+                dpg.set_value("pending_indicator", "[Unsaved]")
+            else:
+                dpg.set_value("pending_indicator", "")
+            time.sleep(0.5)
+
+    threading.Thread(target=update_loop, daemon=True).start()
+
+    return state
+
+
+def run_gui(config, config_path):
+    """Entry point for GUI mode."""
+    build_gui(config, config_path)
+    dpg.start_dearpygui()
+    dpg.destroy_context()

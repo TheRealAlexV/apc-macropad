@@ -1,0 +1,145 @@
+# APC Macropad — Configuration
+# Edit with: python main.py --gui
+# Run silently: python main.py
+
+[device]
+name = "APC mini mk2"       # partial name match for auto-detection
+
+[obs]
+host = "localhost"
+port = 4455
+password = "123qwe123"
+reconnect_delay = 2         # seconds between reconnection attempts
+
+# ── Global LED Settings ──────────────────────────────────────────
+[led]
+default_color = "off"
+
+[led.idle]
+pattern = "none"            # none, wave, ripple, pulse
+speed = 1.0
+
+# ── Pad Bindings ──────────────────────────────────────────────────
+# Each pad sends a MIDI note number (0–63 on APCmini mk2, 8x8 grid).
+# Action types: obs_scene, obs_source_toggle, obs_source_mute,
+#   obs_stream, obs_record, obs_virtualcam, keystroke, launch,
+#   shell, media, obs_volume_mute, obs_filter
+
+[[pads]]
+note = 0
+label = "Scene: OBS Live"
+action = "obs_scene"
+scene = "OBS Live"
+
+[pads.led]
+color = "green"
+pattern = "static"
+speed = 1.0
+
+[[pads]]
+note = 1
+label = "Scene: BRB"
+action = "obs_scene"
+scene = "BRB"
+
+[pads.led]
+color = "yellow"
+pattern = "static"
+speed = 1.0
+
+[[pads]]
+note = 8
+label = "Start/Stop Stream"
+action = "obs_stream"
+
+[pads.led]
+color = "red"
+pattern = "blink"
+speed = 1.0
+
+[[pads]]
+note = 9
+label = "Start/Stop Record"
+action = "obs_record"
+
+[pads.led]
+color = "red"
+pattern = "static"
+speed = 1.0
+
+[[pads]]
+note = 10
+label = "Virtual Cam"
+action = "obs_virtualcam"
+
+[pads.led]
+color = "green"
+pattern = "static"
+speed = 1.0
+
+[[pads]]
+note = 16
+label = "Mic Mute"
+action = "obs_source_mute"
+source = "Yeti Mic"
+
+[pads.led]
+color = "cyan"
+pattern = "static"
+speed = 1.0
+
+[[pads]]
+note = 17
+label = "Desktop Mute"
+action = "obs_source_mute"
+source = "Desktop Audio"
+
+[pads.led]
+color = "blue"
+pattern = "static"
+speed = 1.0
+
+# ── Fader Bindings ────────────────────────────────────────────────
+# Each fader sends a CC number (48–56 on APCmini mk2).
+# Action types: obs_volume
+
+[[faders]]
+cc = 48
+label = "Desktop Volume"
+action = "obs_volume"
+source = "Desktop Audio"
+
+[[faders]]
+cc = 49
+label = "Mic Volume"
+action = "obs_volume"
+source = "Yeti Mic"
+
+# ── System Macro Examples (commented) ─────────────────────────────
+# [[pads]]
+# note = 40
+# label = "Copy"
+# action = "keystroke"
+# keys = "ctrl+c"
+#
+# [[pads]]
+# note = 41
+# label = "Paste"
+# action = "keystroke"
+# keys = "ctrl+v"
+#
+# [[pads]]
+# note = 50
+# label = "Terminal"
+# action = "launch"
+# path = "wt.exe"
+#
+# [[pads]]
+# note = 51
+# label = "Media Play"
+# action = "media"
+# command = "play_pause"
+
+[settings]
+# When true, print MIDI events as they arrive (noisy, for debugging)
+debug_midi = false

@@ -1,0 +1,81 @@
+name: Build Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build executable
+        run: |
+          python -m PyInstaller --onefile --name APC-Macropad `
+            --add-data "config.toml;." `
+            --hidden-import mido `
+            --hidden-import mido.backends.rtmidi `
+            --hidden-import rtmidi `
+            --collect-all mido `
+            --hidden-import pynput `
+            --hidden-import pynput._util.win32 `
+            --hidden-import websockets `
+            --hidden-import dearpygui `
+            --hidden-import dearpygui.dearpygui `
+            --hidden-import packaging `
+            --console --clean main.py
+
+      - name: Verify exe
+        run: |
+          dir dist\APC-Macropad.exe
+          .\dist\APC-Macropad.exe --help
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          Import-Module "$env:ChocolateyInstall\helpers\chocolateyProfile.psm1" -ErrorAction SilentlyContinue
+          refreshenv
+          echo "$env:ProgramFiles\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Build installer
+        run: |
+          & "C:\Program Files (x86)\NSIS\makensis.exe" installer.nsi
+          dir APC-Macropad-Setup.exe
+
+      - name: Upload portable exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: APC-Macropad-Portable
+          path: dist/APC-Macropad.exe
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: APC-Macropad-Setup
+          path: APC-Macropad-Setup.exe
+
+      - name: Create Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/APC-Macropad.exe
+            APC-Macropad-Setup.exe
+          generate_release_notes: true

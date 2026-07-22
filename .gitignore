@@ -1,0 +1,30 @@
+# Build
+build/
+dist/
+*.spec
+*.exe
+APC-Macropad-Setup.exe
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+venv/
+.venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test
+output.log
+error.log
+run.log
+run.err
+*_test.py
