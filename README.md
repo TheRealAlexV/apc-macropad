@@ -27,24 +27,34 @@ Download `APC-Macropad.exe` from [Releases](https://github.com/vaninollc/apc-mac
 
 ### Run
 
+Double-clicking the app opens the **GUI**. Use the window for everything:
+
 ```
-APC-Macropad.exe              # Start engine (MIDI + LEDs + OBS)
-APC-Macropad.exe --gui        # Open configuration editor
+APC-Macropad.exe              # Open the GUI (configure + Start/Stop engine)
+APC-Macropad.exe --start      # Run headless engine only (no GUI)
 APC-Macropad.exe --learn      # Discover MIDI note/CC numbers
 APC-Macropad.exe --list-devices   # List detected MIDI devices
 APC-Macropad.exe --config myconfig.toml  # Use custom config
 ```
 
-### Configure
+### The GUI
 
-Use `--gui` to open the visual config editor:
-- Click any pad on the 8x8 grid to edit its action
-- Set LED color, pattern, and speed per pad
-- Configure fader mappings under the Faders tab
-- Set OBS connection under the OBS tab
-- Configure global LED idle patterns under the LED tab
+The GUI is a single control center:
 
-Or edit `config.toml` directly (seed default on first run).
+- **▶ Start Engine / ■ Stop Engine** — runs the MIDI listener, LED feedback,
+  and OBS connection. Status LEDs (MIDI / LED / OBS) turn green when connected.
+  The engine logs to the panel at the bottom.
+- **8×8 pad grid** — click any pad to edit its action, label, and LED color
+  (visual color-swatch picker), pattern, and speed.
+- **Faders tab** — configure each slider: audio volume, or an analog filter
+  value mapped across a min→max range.
+- **OBS tab** — WebSocket host/port/password.
+- **LED tab** — global default color and idle animations (wave, ripple, pulse).
+- **Settings tab** — MIDI device name and debug logging.
+
+Changes apply to the running engine when you press Start (you can test without
+saving). Use File → Save to write `config.toml`. You can also edit the TOML
+directly.
 
 ### OBS Setup
 

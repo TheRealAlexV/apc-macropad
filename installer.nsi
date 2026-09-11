@@ -46,8 +46,12 @@ Section "Install"
   ; Create Start Menu entries
   CreateDirectory "$SMPROGRAMS\APC Macropad"
   CreateShortCut "$SMPROGRAMS\APC Macropad\APC Macropad.lnk" "$INSTDIR\APC-Macropad.exe"
-  CreateShortCut "$SMPROGRAMS\APC Macropad\Configure.lnk" "$INSTDIR\APC-Macropad.exe" "--gui"
+  CreateShortCut "$SMPROGRAMS\APC Macropad\APC Macropad Engine.lnk" "$INSTDIR\APC-Macropad.exe" "--start"
+  CreateShortCut "$SMPROGRAMS\APC Macropad\MIDI Learn.lnk" "$INSTDIR\APC-Macropad.exe" "--learn"
   CreateShortCut "$SMPROGRAMS\APC Macropad\Uninstall.lnk" "$INSTDIR\uninst.exe"
+
+  ; Optional desktop shortcut for the GUI
+  CreateShortCut "$DESKTOP\APC Macropad.lnk" "$INSTDIR\APC-Macropad.exe"
 
   ; Write uninstaller
   WriteUninstaller "$INSTDIR\uninst.exe"
@@ -72,9 +76,13 @@ Section "Uninstall"
 
   ; Remove Start Menu
   Delete "$SMPROGRAMS\APC Macropad\APC Macropad.lnk"
-  Delete "$SMPROGRAMS\APC Macropad\Configure.lnk"
+  Delete "$SMPROGRAMS\APC Macropad\APC Macropad Engine.lnk"
+  Delete "$SMPROGRAMS\APC Macropad\MIDI Learn.lnk"
   Delete "$SMPROGRAMS\APC Macropad\Uninstall.lnk"
   RMDir "$SMPROGRAMS\APC Macropad"
+
+  ; Remove desktop shortcut
+  Delete "$DESKTOP\APC Macropad.lnk"
 
   ; Remove registry
   DeleteRegKey HKLM "${PRODUCT_UNINST_KEY}"

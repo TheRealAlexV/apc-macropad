@@ -2,10 +2,10 @@
 REM APC Macropad Launcher for Windows
 REM
 REM Usage:
-REM   run.bat              -> Start engine (MIDI + OBS + LED)
-REM   run.bat --gui        -> Open configuration editor
+REM   run.bat              -> Open the GUI (configure + Start/Stop engine)
+REM   run.bat --start      -> Run headless engine only
 REM   run.bat --learn      -> MIDI learn mode
-REM   run.bat --list       -> List MIDI devices
+REM   run.bat --list-devices -> List MIDI devices
 
 setlocal
 set "SCRIPT_DIR=%~dp0"

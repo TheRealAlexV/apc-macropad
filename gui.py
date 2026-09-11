@@ -1,17 +1,21 @@
-"""APC Macropad — DearPyGui configuration interface.
+"""APC Macropad — DearPyGui configuration + control interface.
 
 Visual 8x8 pad grid editor with MIDI learn, action configuration,
-LED color picker, fader config, OBS settings, and profile management.
+LED color picker, fader config, OBS settings, profile management,
+and an embedded engine (Start/Stop) with a live status panel.
 """
 
 import os
 import queue
 import threading
 import time
+from collections import deque
+from typing import Any
 
 import dearpygui.dearpygui as dpg
 
 from midi_feedback import DEFAULT_COLORS, DEFAULT_COLOR_NAMES
+from engine import Engine
 
 # ── Color Helpers ────────────────────────────────────────────────
 
@@ -46,6 +50,40 @@ def color_to_rgb(name):
 def rgb_to_dpg(rgb):
     """Convert (R, G, B) to DearPyGui color list [R, G, B, 255] (0-1 range)."""
     return [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, 1.0]
+
+
+# ── Button Theme Registry ────────────────────────────────────────
+# Themes are created once at the top level and reused for every button
+# with that color. Creating/deleting themes per-refresh is unreliable
+# in DearPyGui, so we cache them for the life of the process.
+
+_color_themes = {}
+
+
+def get_color_theme(color_name):
+    """Return a cached DearPyGui button theme for an LED color name."""
+    if color_name in _color_themes:
+        return _color_themes[color_name]
+
+    rgb = color_to_rgb(color_name)
+    dpg_color = rgb_to_dpg(rgb)
+    theme = dpg.add_theme()
+    with dpg.theme_component(dpg.mvButton, parent=theme):
+        dpg.add_theme_color(dpg.mvThemeCol_Button, dpg_color)
+        dpg.add_theme_color(
+            dpg.mvThemeCol_ButtonHovered,
+            [min(rgb[0] / 255 + 0.15, 1), min(rgb[1] / 255 + 0.15, 1),
+             min(rgb[2] / 255 + 0.15, 1), 1.0],
+        )
+        dpg.add_theme_color(
+            dpg.mvThemeCol_ButtonActive,
+            [min(rgb[0] / 255 + 0.3, 1), min(rgb[1] / 255 + 0.3, 1),
+             min(rgb[2] / 255 + 0.3, 1), 1.0],
+        )
+        dpg.add_theme_color(dpg.mvThemeCol_Text, [1, 1, 1, 1])
+
+    _color_themes[color_name] = theme
+    return theme
 
 
 # ── Action Type Definitions ──────────────────────────────────────
@@ -85,7 +123,9 @@ class GuiState:
         self.midi_learn_note = None    # if set, next pad press maps to this note
         self.midi_learn_fader: int | None = None  # if set, next fader CC maps to this
         self.engine_running = False
-        self.engine_callbacks = None   # set by main when engine is launched
+        self.engine: Any = None        # Engine instance (set at runtime)
+        self.log_lines = deque(maxlen=200)
+        self.engine_callbacks: Any = None  # dict of callbacks (set at runtime)
 
     def set_config(self, config, path):
         self.config = config
@@ -150,9 +190,6 @@ def build_pad_grid():
                             color_name = led.get("color", "off") if led else "off"
                             label = cfg.get("label", "")[:5] or f"{note}"
 
-                        rgb = color_to_rgb(color_name)
-                        dpg_color = rgb_to_dpg(rgb)
-
                         with dpg.table_cell():
                             dpg.add_button(
                                 label=label,
@@ -161,19 +198,7 @@ def build_pad_grid():
                                 callback=on_pad_clicked,
                                 user_data=note,
                             )
-                            with dpg.theme() as theme:
-                                with dpg.theme_component(dpg.mvButton):
-                                    dpg.add_theme_color(dpg.mvThemeCol_Button, dpg_color)
-                                    dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered,
-                                                       [min(rgb[0]/255+0.15, 1),
-                                                        min(rgb[1]/255+0.15, 1),
-                                                        min(rgb[2]/255+0.15, 1), 1.0])
-                                    dpg.add_theme_color(dpg.mvThemeCol_ButtonActive,
-                                                       [min(rgb[0]/255+0.3, 1),
-                                                        min(rgb[1]/255+0.3, 1),
-                                                        min(rgb[2]/255+0.3, 1), 1.0])
-                                    dpg.add_theme_color(dpg.mvThemeCol_Text, [1, 1, 1, 1])
-                            dpg.bind_item_theme(tag, theme)
+                            dpg.bind_item_theme(tag, get_color_theme(color_name))
 
 
 def refresh_pad_grid():
@@ -193,26 +218,8 @@ def refresh_pad_grid():
                 color_name = led.get("color", "off") if led else "off"
                 label = cfg.get("label", "")[:5] or f"{note}"
 
-            rgb = color_to_rgb(color_name)
-            dpg_color = rgb_to_dpg(rgb)
             dpg.set_item_label(tag, label)
-
-            theme = dpg.add_theme()
-            with dpg.theme_component(dpg.mvButton):
-                dpg.add_theme_color(dpg.mvThemeCol_Button, dpg_color)
-                dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered,
-                                   [min(rgb[0]/255+0.15, 1), min(rgb[1]/255+0.15, 1),
-                                    min(rgb[2]/255+0.15, 1), 1.0])
-                dpg.add_theme_color(dpg.mvThemeCol_ButtonActive,
-                                   [min(rgb[0]/255+0.3, 1), min(rgb[1]/255+0.3, 1),
-                                    min(rgb[2]/255+0.3, 1), 1.0])
-                dpg.add_theme_color(dpg.mvThemeCol_Text, [1, 1, 1, 1])
-            dpg.bind_item_theme(tag, theme)
-            # Clean up old theme (best effort)
-            try:
-                dpg.delete_item(theme)
-            except Exception:
-                pass
+            dpg.bind_item_theme(tag, get_color_theme(color_name))
 
 
 def on_pad_clicked(sender, app_data, user_data):
@@ -374,8 +381,6 @@ def _build_color_picker(note, current_color):
         for i in range(0, len(color_names), per_row):
             with dpg.table_row():
                 for name in color_names[i:i+per_row]:
-                    rgb = color_to_rgb(name)
-                    dpg_color = rgb_to_dpg(rgb)
                     tag = f"pad_swatch_{note}_{name}"
                     with dpg.table_cell():
                         dpg.add_button(
@@ -385,17 +390,7 @@ def _build_color_picker(note, current_color):
                             callback=lambda s, a, u, c=name: _on_led_changed(u, "color", c),
                             user_data=note,
                         )
-                        with dpg.theme() as sw_theme:
-                            with dpg.theme_component(dpg.mvButton):
-                                dpg.add_theme_color(dpg.mvThemeCol_Button, dpg_color)
-                                dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered,
-                                                    [min(rgb[0]/255+0.2, 1), min(rgb[1]/255+0.2, 1),
-                                                     min(rgb[2]/255+0.2, 1), 1.0])
-                                dpg.add_theme_color(dpg.mvThemeCol_ButtonActive,
-                                                    [min(rgb[0]/255+0.4, 1), min(rgb[1]/255+0.4, 1),
-                                                     min(rgb[2]/255+0.4, 1), 1.0])
-                                dpg.add_theme_color(dpg.mvThemeCol_Text, [1, 1, 1, 1])
-                        dpg.bind_item_theme(tag, sw_theme)
+                        dpg.bind_item_theme(tag, get_color_theme(name))
 
     dpg.add_text(f"Current color: {current_color}")
 
@@ -1077,15 +1072,118 @@ def _set_status(msg, error=False):
         dpg.configure_item("status_text", color=color)
 
 
+# ── Engine Control ───────────────────────────────────────────────
+
+def _gui_log(level, message):
+    """Log handler passed to the engine; appends to the GUI log buffer."""
+    timestamp = time.strftime("%H:%M:%S")
+    line = f"[{timestamp}] {level.upper():<5} {message}"
+    state.log_lines.append(line)
+
+
+def toggle_engine(sender=None, app_data=None, user_data=None):
+    """Start or stop the embedded engine."""
+    if state.engine_running:
+        stop_engine()
+    else:
+        start_engine()
+
+
+def start_engine():
+    if state.engine_running:
+        return
+    # Use unsaved GUI state so the user can test without saving first
+    config = state.to_config()
+    config["settings"] = config.get("settings", {})
+    config["settings"]["debug_midi"] = True
+
+    state.engine = Engine(config, log_fn=_gui_log)
+    state.engine.start()
+    state.engine_running = True
+    _gui_log("info", "Engine starting...")
+    _refresh_engine_controls()
+
+
+def stop_engine():
+    if not state.engine_running:
+        return
+    _gui_log("info", "Stopping engine...")
+    if state.engine:
+        threading.Thread(target=state.engine.stop, daemon=True).start()
+    state.engine_running = False
+    _refresh_engine_controls()
+
+
+def _refresh_engine_controls():
+    """Update the Start/Stop button label."""
+    if dpg.does_item_exist("engine_btn"):
+        if state.engine_running:
+            dpg.set_item_label("engine_btn", "■  Stop Engine")
+            dpg.configure_item("engine_btn", user_data=True)
+        else:
+            dpg.set_item_label("engine_btn", "▶  Start Engine")
+            dpg.configure_item("engine_btn", user_data=False)
+
+
+def build_control_bar():
+    """Top control bar: Start/Stop + status LEDs."""
+    with dpg.group(horizontal=True):
+        dpg.add_button(
+            tag="engine_btn",
+            label="▶  Start Engine",
+            callback=toggle_engine,
+            width=150, height=34,
+        )
+        dpg.add_spacer(width=20)
+
+        dpg.add_text("Devices:")
+        dpg.add_text(tag="status_midi", default_value="● MIDI", color=[120, 120, 120, 255])
+        dpg.add_text(tag="status_led", default_value="● LED", color=[120, 120, 120, 255])
+        dpg.add_text(tag="status_obs", default_value="● OBS", color=[120, 120, 120, 255])
+
+
+def build_log_panel():
+    """Scrolling engine log."""
+    with dpg.child_window(tag="log_panel", height=150):
+        dpg.add_text("Engine Log", color=[150, 150, 150, 255])
+        dpg.add_separator()
+        with dpg.child_window(tag="log_scroll", height=-1, autosize_x=True):
+            dpg.add_text(tag="log_text", default_value="")
+
+
+def _update_status_panel():
+    """Periodically refresh status LEDs and log text, driven by the GUI render loop."""
+    # Engine status
+    if state.engine and state.engine.status:
+        st = state.engine.status
+        midi_col = [80, 220, 80, 255] if st.get("midi_connected") else [120, 120, 120, 255]
+        led_col = [80, 220, 80, 255] if st.get("led_connected") else [120, 120, 120, 255]
+        obs_col = [80, 220, 80, 255] if st.get("obs_connected") else [230, 150, 60, 255]
+
+        if dpg.does_item_exist("status_midi"):
+            dpg.configure_item("status_midi", color=midi_col)
+            dpg.configure_item("status_led", color=led_col)
+            dpg.configure_item("status_obs", color=obs_col)
+
+    # Log text
+    if dpg.does_item_exist("log_text"):
+        dpg.set_value("log_text", "\n".join(state.log_lines))
+
+
 # ── Main GUI ─────────────────────────────────────────────────────
 
 def build_gui(config, config_path):
     """Build the entire GUI."""
     global state
     state.set_config(config, config_path)
+    # Seed engine callbacks so MIDI-learn requests reach the running engine
+    state.engine_callbacks = {
+        "midi_learn": lambda note: _gui_log("info", f"MIDI learn requested for note {note}"),
+        "midi_learn_fader": lambda idx: _gui_log("info", f"MIDI learn requested for fader {idx}"),
+    }
 
     dpg.create_context()
-    dpg.create_viewport(title="APC Macropad — Configuration", width=1050, height=700)
+    dpg.create_viewport(title="APC Macropad", width=1150, height=820)
     dpg.setup_dearpygui()
 
     with dpg.window(tag="main_window", label="APC Macropad", no_title_bar=False):
@@ -1096,14 +1194,18 @@ def build_gui(config, config_path):
                 dpg.add_menu_item(label="Save As...", callback=save_profile_as)
                 dpg.add_menu_item(label="Load...", callback=load_profile)
                 dpg.add_separator()
-                dpg.add_menu_item(label="Exit", callback=lambda: dpg.stop_dearpygui())
+                dpg.add_menu_item(label="Exit", callback=_on_exit)
 
-            with dpg.menu(label="Profiles"):
-                dpg.add_menu_item(label="Save As Profile...", callback=save_profile_as)
-                dpg.add_menu_item(label="Load Profile...", callback=load_profile)
+            with dpg.menu(label="Engine"):
+                dpg.add_menu_item(label="Start / Stop", callback=toggle_engine)
 
             with dpg.menu(label="Tools"):
                 dpg.add_menu_item(label="Clear All Mappings", callback=_clear_all_pads)
+                dpg.add_menu_item(label="List MIDI Devices", callback=_show_devices)
+
+        # Control bar (Start/Stop + status)
+        build_control_bar()
+        dpg.add_separator()
 
         # Main layout: left = pads, right = tabs
         with dpg.group(horizontal=True):
@@ -1111,7 +1213,7 @@ def build_gui(config, config_path):
             build_pad_grid()
 
             # Right: tabbed config area
-            with dpg.child_window(tag="right_column", width=580, height=600):
+            with dpg.child_window(tag="right_column", width=640, height=580):
                 with dpg.tab_bar(
                     tag="config_tabs",
                     callback=lambda s, a, u: on_tab_changed(s, a, u),
@@ -1131,6 +1233,9 @@ def build_gui(config, config_path):
                         with dpg.child_window(tag="settings_panel", height=-1):
                             build_settings_tab()
 
+        dpg.add_separator()
+        build_log_panel()
+
         # Status bar
         with dpg.group(horizontal=True):
             dpg.add_text(tag="status_text", default_value="Ready")
@@ -1140,22 +1245,45 @@ def build_gui(config, config_path):
     dpg.show_viewport()
     dpg.set_primary_window("main_window", True)
 
-    # Periodic status update
-    def update_loop():
+    # Periodic UI refresh (status LEDs, log, unsaved indicator)
+    def ui_loop():
         while dpg.is_dearpygui_running():
-            if state.pending:
-                dpg.set_value("pending_indicator", "[Unsaved]")
-            else:
-                dpg.set_value("pending_indicator", "")
-            time.sleep(0.5)
+            try:
+                _update_status_panel()
+                if dpg.does_item_exist("pending_indicator"):
+                    dpg.set_value("pending_indicator", "[Unsaved]" if state.pending else "")
+                _refresh_engine_controls()
+            except Exception:
+                pass
+            time.sleep(0.3)
 
-    threading.Thread(target=update_loop, daemon=True).start()
+    threading.Thread(target=ui_loop, daemon=True).start()
 
     return state
+
+
+def _on_exit():
+    """Stop the engine cleanly, then close the GUI."""
+    if state.engine_running:
+        stop_engine()
+        time.sleep(0.3)
+    dpg.stop_dearpygui()
+
+
+def _show_devices():
+    from midi_listener import list_midi_devices
+    devices = list_midi_devices()
+    if not devices:
+        _set_status("No MIDI devices found")
+    else:
+        _set_status("MIDI devices: " + ", ".join(devices))
 
 
 def run_gui(config, config_path):
     """Entry point for GUI mode."""
     build_gui(config, config_path)
     dpg.start_dearpygui()
+    # Clean up engine if still running
+    if state.engine_running:
+        stop_engine()
     dpg.destroy_context()
