@@ -101,7 +101,9 @@ speed = 1.0
 
 # ── Fader Bindings ────────────────────────────────────────────────
 # Each fader sends a CC number (48–56 on APCmini mk2).
-# Action types: obs_volume
+# Action types:
+#   obs_volume         -> map slider to audio source volume (dB)
+#   obs_filter_value   -> map slider to a numeric filter setting (analog)
 
 [[faders]]
 cc = 48
@@ -114,6 +116,17 @@ cc = 49
 label = "Mic Volume"
 action = "obs_volume"
 source = "Yeti Mic"
+
+[[faders]]
+cc = 50
+label = "Zoom Level"
+action = "obs_filter_value"
+source = "Main Live"
+filter = "HeadZoom"
+setting = "face_detection_zoom.zoom_level"
+value_type = "float"
+min_value = 0.0
+max_value = 1.0
 
 # ── System Macro Examples (commented) ─────────────────────────────
 # [[pads]]

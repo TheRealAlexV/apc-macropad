@@ -129,6 +129,29 @@ source = "Desktop Audio"
 | `shell` | Run command | `command` |
 | `media` | Media key | `command` (play_pause, next, prev, vol_up, vol_down, mute) |
 
+### Fader Action Types (analog controls)
+
+| Type | Description | Parameters |
+|------|-------------|------------|
+| `obs_volume` | Map slider to audio source volume (dB) | `source` |
+| `obs_filter_value` | Map slider to a numeric filter setting | `source`, `filter`, `setting`, `min_value`, `max_value`, `value_type` |
+
+The `obs_filter_value` action maps the slider (MIDI CC 0–127) linearly to
+`[min_value, max_value]`. Example — control a "HeadZoom" filter's zoom level:
+
+```toml
+[[faders]]
+cc = 50
+label = "Zoom Level"
+action = "obs_filter_value"
+source = "Main Live"
+filter = "HeadZoom"
+setting = "face_detection_zoom.zoom_level"
+value_type = "float"
+min_value = 0.0
+max_value = 1.0
+```
+
 ### LED Colors
 
 `off`, `red`, `red_dark`, `red_bright`, `amber`, `orange`, `yellow`, `yellow_bright`, `green`, `green_bright`, `cyan`, `cyan_bright`, `blue`, `blue_bright`, `purple`, `magenta`, `pink`, `pink_bright`, `white`, `white_warm`

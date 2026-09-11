@@ -200,7 +200,7 @@ class Executor:
         await self.obs.toggle_source_mute(source)
         return None
 
-    # ── Fader-specific volume handling ───────────────────────────
+    # ── Fader-specific handling ──────────────────────────────────
 
     def midi_to_db(self, midi_value):
         """Convert MIDI CC value 0–127 to dB range (-60 to 0)."""
@@ -212,10 +212,38 @@ class Executor:
         db = 20 * math.log10(normalized)
         return max(-60.0, min(0.0, db))
 
+    def midi_to_range(self, midi_value, min_value, max_value, value_type="float"):
+        """Map MIDI CC 0–127 to a value in [min_value, max_value].
+
+        value_type: 'float' (continuous) or 'int' (discrete steps).
+        """
+        normalized = midi_value / 127.0
+        value = min_value + normalized * (max_value - min_value)
+        if value_type == "int":
+            return int(round(value))
+        return value
+
     async def handle_fader(self, fader_config, midi_value):
         """Handle a fader CC event."""
         action = fader_config.get("action", "")
+
         if action == "obs_volume":
             source = fader_config.get("source", "")
             db = self.midi_to_db(midi_value)
             await self.obs.set_volume(source, db)
+
+        elif action == "obs_filter_value":
+            source = fader_config.get("source", "")
+            filter_name = fader_config.get("filter", "")
+            setting = fader_config.get("setting", "")
+            min_value = float(fader_config.get("min_value", 0.0))
+            max_value = float(fader_config.get("max_value", 1.0))
+            value_type = fader_config.get("value_type", "float")
+
+            if not source or not filter_name or not setting:
+                return "obs_filter_value requires source, filter, and setting"
+
+            value = self.midi_to_range(midi_value, min_value, max_value, value_type)
+            ok = await self.obs.set_filter_value(source, filter_name, setting, value)
+            if not ok:
+                return f"Failed to set {setting} on {filter_name}"

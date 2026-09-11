@@ -180,6 +180,36 @@ class ObsController:
             "inputVolumeDb": volume_db,
         })
 
+    async def get_source_filter_settings(self, source_name, filter_name):
+        """Get current filter settings as a dict."""
+        resp = await self.send("GetSourceFilter", {
+            "sourceName": source_name,
+            "filterName": filter_name,
+        })
+        if not resp:
+            return None
+        return resp.get("responseData", {}).get("filterSettings", {})
+
+    async def set_filter_value(self, source_name, filter_name, setting, value):
+        """Set a single filter setting value, preserving other settings.
+
+        Fetches current settings, modifies the target key, and sends the
+        complete merged settings object back (safest for plugin filters
+        like shadertastic that store dotted-key settings).
+        """
+        current = await self.get_source_filter_settings(source_name, filter_name)
+        if current is None:
+            self._log("warning", f"Filter '{filter_name}' not found on '{source_name}'")
+            return False
+
+        current[setting] = value
+        result = await self.send("SetSourceFilterSettings", {
+            "sourceName": source_name,
+            "filterName": filter_name,
+            "filterSettings": current,
+        })
+        return result is not None
+
     async def get_current_scene(self):
         resp = await self.send("GetCurrentProgramScene")
         return resp.get("responseData", {}).get("currentProgramSceneName") if resp else None

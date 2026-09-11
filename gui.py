@@ -83,6 +83,7 @@ class GuiState:
         self.faders_config = []        # [{cc, label, action, ...}]
         self.pending = False           # unsaved changes
         self.midi_learn_note = None    # if set, next pad press maps to this note
+        self.midi_learn_fader: int | None = None  # if set, next fader CC maps to this
         self.engine_running = False
         self.engine_callbacks = None   # set by main when engine is launched
 
@@ -290,11 +291,10 @@ def _build_pad_config(note):
     dpg.add_separator()
     dpg.add_spacer()
 
-    dpg.add_button(label="MIDI Learn", callback=lambda: _start_midi_learn(note))
-    dpg.add_same_line()
-    dpg.add_button(label="Clear", callback=lambda: _clear_pad(note))
-    dpg.add_same_line()
-    dpg.add_button(label="Remove", callback=lambda: _remove_pad(note))
+    with dpg.group(horizontal=True):
+        dpg.add_button(label="MIDI Learn", callback=lambda: _start_midi_learn(note))
+        dpg.add_button(label="Clear", callback=lambda: _clear_pad(note))
+        dpg.add_button(label="Remove", callback=lambda: _remove_pad(note))
 
     if state.midi_learn_note == note:
         dpg.add_text("Listening... press the physical pad to assign.",
@@ -360,25 +360,53 @@ def _build_action_params(note, cfg):
                      callback=_on_field_changed)
 
 
+def _build_color_picker(note, current_color):
+    """Build a grid of color swatch buttons for visual color selection."""
+    swatch_size = 26
+    per_row = 7
+    color_names = DEFAULT_COLOR_NAMES
+
+    with dpg.table(header_row=False, borders_innerH=False, borders_innerV=False,
+                   policy=dpg.mvTable_SizingFixedFit):
+        for _ in range(per_row):
+            dpg.add_table_column()
+
+        for i in range(0, len(color_names), per_row):
+            with dpg.table_row():
+                for name in color_names[i:i+per_row]:
+                    rgb = color_to_rgb(name)
+                    dpg_color = rgb_to_dpg(rgb)
+                    tag = f"pad_swatch_{note}_{name}"
+                    with dpg.table_cell():
+                        dpg.add_button(
+                            label="X" if name == current_color else "",
+                            tag=tag,
+                            width=swatch_size, height=swatch_size,
+                            callback=lambda s, a, u, c=name: _on_led_changed(u, "color", c),
+                            user_data=note,
+                        )
+                        with dpg.theme() as sw_theme:
+                            with dpg.theme_component(dpg.mvButton):
+                                dpg.add_theme_color(dpg.mvThemeCol_Button, dpg_color)
+                                dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered,
+                                                    [min(rgb[0]/255+0.2, 1), min(rgb[1]/255+0.2, 1),
+                                                     min(rgb[2]/255+0.2, 1), 1.0])
+                                dpg.add_theme_color(dpg.mvThemeCol_ButtonActive,
+                                                    [min(rgb[0]/255+0.4, 1), min(rgb[1]/255+0.4, 1),
+                                                     min(rgb[2]/255+0.4, 1), 1.0])
+                                dpg.add_theme_color(dpg.mvThemeCol_Text, [1, 1, 1, 1])
+                        dpg.bind_item_theme(tag, sw_theme)
+
+    dpg.add_text(f"Current color: {current_color}")
+
+
 def _build_led_config(note, cfg):
     led = cfg.get("led", {})
-    dpg.add_text("LED Settings:")
-    dpg.add_text("Color:")
+    dpg.add_text("LED Color:")
     color_name = led.get("color", "off")
-    try:
-        current_color_idx = DEFAULT_COLOR_NAMES.index(color_name)
-    except ValueError:
-        current_color_idx = 0
+    _build_color_picker(note, color_name)
 
-    dpg.add_combo(
-        tag=f"pad_led_color_{note}",
-        items=DEFAULT_COLOR_NAMES,
-        default_value=color_name,
-        width=120,
-        callback=lambda s, a, u: _on_led_changed(u, "color", a),
-        user_data=note,
-    )
-
+    dpg.add_spacer()
     dpg.add_text("Pattern:")
     patterns = ["static", "blink", "breathe", "double_blink"]
     current_pattern = led.get("pattern", "static")
@@ -386,18 +414,18 @@ def _build_led_config(note, cfg):
         tag=f"pad_led_pattern_{note}",
         items=patterns,
         default_value=current_pattern,
-        width=120,
+        width=160,
         callback=lambda s, a, u: _on_led_changed(u, "pattern", a),
         user_data=note,
     )
 
-    dpg.add_text("Speed:")
+    dpg.add_text("Pattern Speed:")
     current_speed = led.get("speed", 1.0)
     dpg.add_slider_float(
         tag=f"pad_led_speed_{note}",
         default_value=current_speed,
         min_value=0.1, max_value=10.0,
-        width=200,
+        width=220,
         callback=lambda s, a, u: _on_led_changed(u, "speed", a),
         user_data=note,
     )
@@ -445,11 +473,19 @@ def _on_field_changed(sender, app_data, user_data):
         if idx < len(state.faders_config):
             cfg = state.faders_config[idx]
             tag_str = dpg.get_item_alias(sender)
-            if tag_str and "label" in tag_str:
+            if tag_str and tag_str.startswith(f"fader_label_"):
                 cfg["label"] = app_data
-            elif tag_str and "source" in tag_str:
+            elif tag_str and tag_str.startswith(f"fader_source_"):
                 cfg["source"] = app_data
-            elif tag_str and "cc" in tag_str:
+            elif tag_str and tag_str.startswith(f"fader_filter_"):
+                cfg["filter"] = app_data
+            elif tag_str and tag_str.startswith(f"fader_setting_"):
+                cfg["setting"] = app_data
+            elif tag_str and tag_str.startswith(f"fader_min_"):
+                cfg["min_value"] = float(app_data)
+            elif tag_str and tag_str.startswith(f"fader_max_"):
+                cfg["max_value"] = float(app_data)
+            elif tag_str and tag_str.startswith(f"fader_cc_"):
                 try:
                     cfg["cc"] = int(app_data)
                 except ValueError:
@@ -506,12 +542,34 @@ def _add_fader():
         new_cc = 48
         while any(f.get("cc") == new_cc for f in state.faders_config):
             new_cc += 1
-    state.faders_config.append({"cc": new_cc, "label": f"Fader {len(state.faders_config)+1}", "action": "obs_volume", "source": ""})
+    state.faders_config.append({
+        "cc": new_cc,
+        "label": f"Fader {len(state.faders_config)+1}",
+        "action": "obs_volume",
+        "source": "",
+        "filter": "",
+        "setting": "",
+        "value_type": "float",
+        "min_value": 0.0,
+        "max_value": 1.0,
+    })
     state.selected_fader = len(state.faders_config) - 1
     state.selected_pad = None
     state.pending = True
     refresh_config_panel()
     refresh_fader_list()
+
+
+FADER_ACTIONS = [
+    ("obs_volume",       "OBS: Audio Volume"),
+    ("obs_filter_value", "OBS: Filter Value (analog)"),
+]
+
+def get_fader_action_display(action_type):
+    for atype, display in FADER_ACTIONS:
+        if atype == action_type:
+            return display
+    return action_type
 
 
 def _build_fader_config(idx):
@@ -527,30 +585,100 @@ def _build_fader_config(idx):
 
     dpg.add_text("Label:")
     dpg.add_input_text(tag=f"fader_label_{idx}", default_value=cfg.get("label", ""),
-                      width=240, callback=_on_field_changed)
+                      width=260, callback=_on_field_changed)
 
     dpg.add_text("Action:")
     action = cfg.get("action", "obs_volume")
+    action_items = [d for a, d in FADER_ACTIONS]
     dpg.add_combo(
         tag=f"fader_action_{idx}",
-        items=["obs_volume"],
-        default_value=action,
-        width=240,
+        items=action_items,
+        default_value=get_fader_action_display(action),
+        width=260,
         callback=lambda s, a, u: _on_fader_action(u, a),
         user_data=idx,
     )
 
-    dpg.add_text("Source:")
-    dpg.add_input_text(tag=f"fader_source_{idx}", default_value=cfg.get("source", ""),
-                      width=240, callback=_on_field_changed)
+    dpg.add_spacer()
+    dpg.add_separator()
+
+    if action == "obs_filter_value":
+        dpg.add_text("Source Name (e.g. 'Main Live'):")
+        dpg.add_input_text(tag=f"fader_source_{idx}", default_value=cfg.get("source", ""),
+                          width=260, callback=_on_field_changed)
+
+        dpg.add_text("Filter Name (e.g. 'HeadZoom'):")
+        dpg.add_input_text(tag=f"fader_filter_{idx}", default_value=cfg.get("filter", ""),
+                          width=260, callback=_on_field_changed)
+
+        dpg.add_text("Setting Key (e.g. 'face_detection_zoom.zoom_level'):")
+        dpg.add_input_text(tag=f"fader_setting_{idx}", default_value=cfg.get("setting", ""),
+                          width=260, callback=_on_field_changed)
+
+        dpg.add_text("Value Type:")
+        value_type = cfg.get("value_type", "float")
+        dpg.add_combo(
+            tag=f"fader_valuetype_{idx}",
+            items=["float", "int"],
+            default_value=value_type,
+            width=120,
+            callback=lambda s, a, u: _on_fader_field(u, "value_type", a),
+            user_data=idx,
+        )
+
+        dpg.add_text("Min Value:")
+        dpg.add_input_double(tag=f"fader_min_{idx}", default_value=float(cfg.get("min_value", 0.0)),
+                            width=120, callback=_on_field_changed, step=0.01)
+
+        dpg.add_text("Max Value:")
+        dpg.add_input_double(tag=f"fader_max_{idx}", default_value=float(cfg.get("max_value", 1.0)),
+                            width=120, callback=_on_field_changed, step=0.01)
+
+        dpg.add_spacer()
+        dpg.add_text(
+            "Slider (0-127) maps linearly to [Min, Max].\n"
+            "Example: Min=0, Max=1 -> slider 63 = 0.5",
+            color=[140, 140, 140, 255],
+        )
+
+    elif action == "obs_volume":
+        dpg.add_text("Audio Source Name:")
+        dpg.add_input_text(tag=f"fader_source_{idx}", default_value=cfg.get("source", ""),
+                          width=260, callback=_on_field_changed)
 
     dpg.add_spacer()
-    dpg.add_button(label="Remove", callback=lambda: _remove_fader(idx))
+    dpg.add_separator()
+    with dpg.group(horizontal=True):
+        dpg.add_button(label="MIDI Learn", callback=lambda: _start_midi_learn_fader(idx))
+        dpg.add_button(label="Remove", callback=lambda: _remove_fader(idx))
+
+    if state.midi_learn_fader == idx:
+        dpg.add_text("Listening... move the physical fader to assign.",
+                     color=[255, 200, 50, 255])
 
 
-def _on_fader_action(idx, action):
+def _start_midi_learn_fader(idx):
+    state.midi_learn_fader = idx
+    if state.engine_callbacks and state.engine_callbacks.get("midi_learn"):
+        state.engine_callbacks["midi_learn_fader"](idx)
+    refresh_config_panel()
+
+
+def _on_fader_action(idx, display_name):
+    if idx >= len(state.faders_config):
+        return
+    for atype, display in FADER_ACTIONS:
+        if display == display_name:
+            state.faders_config[idx]["action"] = atype
+            state.pending = True
+            refresh_config_panel()
+            refresh_fader_list()
+            return
+
+
+def _on_fader_field(idx, field, value):
     if idx < len(state.faders_config):
-        state.faders_config[idx]["action"] = action
+        state.faders_config[idx][field] = value
         state.pending = True
 
 
@@ -859,7 +987,17 @@ def _toml_dumps(config):
         lines.append(f"cc = {fader.get('cc', 0)}")
         lines.append(f'label = "{fader.get("label", "")}"')
         lines.append(f'action = "{fader.get("action", "obs_volume")}"')
-        lines.append(f'source = "{fader.get("source", "")}"')
+
+        action = fader.get("action", "obs_volume")
+        if action == "obs_volume":
+            lines.append(f'source = "{fader.get("source", "")}"')
+        elif action == "obs_filter_value":
+            lines.append(f'source = "{fader.get("source", "")}"')
+            lines.append(f'filter = "{fader.get("filter", "")}"')
+            lines.append(f'setting = "{fader.get("setting", "")}"')
+            lines.append(f'value_type = "{fader.get("value_type", "float")}"')
+            lines.append(f"min_value = {fader.get('min_value', 0.0)}")
+            lines.append(f"max_value = {fader.get('max_value', 1.0)}")
         lines.append("")
 
     # [settings]
